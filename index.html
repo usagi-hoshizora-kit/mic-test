@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>マイクのテスト</title>
+<style>
+body{font-family:"Noto Sans JP","Hiragino Sans",sans-serif;font-size:18px;line-height:1.6;max-width:860px;margin:0 auto;padding:16px;color:#1c2430;background:#f5f6f8}
+h1{font-size:26px;margin:0}
+h2{font-size:20px;margin:0 0 4px}
+section{background:#fff;border:1px solid #d5dae1;border-radius:10px;padding:14px 16px;margin:12px 0}
+button{font:inherit;font-weight:bold;padding:10px 18px;margin:4px 6px 4px 0;border:0;border-radius:8px;background:#1d5fae;color:#fff;cursor:pointer}
+button:disabled{background:#aab3bf;cursor:default}
+button.stop{background:#b3261e}
+button.stop:disabled{background:#aab3bf}
+.st{font-size:22px;font-weight:bold;margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.ok{color:#0b6b3a}.ng{color:#b3261e}.wait{color:#5b6675}
+.small{font-size:14px;color:#4a5563;margin:4px 0}
+#time{font-size:48px;font-weight:bold;font-variant-numeric:tabular-nums;line-height:1.2}
+#bar{height:18px;background:#e3e7ec;border-radius:9px;overflow:hidden}
+#lv{height:100%;width:0;background:#2a8a57}
+#low{font-weight:bold;color:#b3261e;min-height:1.6em}
+#text{min-height:5em;max-height:12em;overflow:auto;border:1px solid #d5dae1;border-radius:8px;padding:8px}
+#interim{color:#6b7480}
+textarea,input{font:inherit;font-size:15px;width:100%;box-sizing:border-box;border:1px solid #aab3bf;border-radius:8px;padding:8px}
+textarea{height:16em}
+</style>
+</head>
+<body>
+<h1>マイクのテスト</h1>
+<p class="small" id="where"></p>
+<p class="small">音声は、文字にするためにブラウザの提供元へ送られる場合があります。このページは録音を残しません。話した言葉は下の「結果」に入りません。</p>
+
+<section><h2>読む文（架空）</h2>
+<p>「今日の研修では、話し合いの進め方について考えました。一つ目は、はじめに目的をそろえることです。二つ目は、出た意見を短くまとめることです。」</p></section>
+
+<section><h2>① マイクだけ</h2>
+<button id="b1">5秒ためす</button><div class="st wait" id="s1">まだ</div></section>
+
+<section><h2>② 文字にするだけ</h2>
+<button id="b2">20秒ためす</button><div class="st wait" id="s2">まだ</div></section>
+
+<section><h2>③ マイクの音量と文字を同時に</h2>
+<button id="b3">5分ためす</button><button id="b4">60分ためす</button><button id="bstop" class="stop" disabled>止める</button>
+<div class="st wait" id="s3">まだ</div></section>
+
+<section>
+<div id="time">00:00:00</div>
+<div id="bar"><div id="lv"></div></div>
+<div id="low" role="status"></div>
+<div id="text"><span id="final"></span><span id="interim"></span></div></section>
+
+<section><h2>④ 別ページから本体に渡す</h2>
+<div id="gasbox" hidden><label class="small" for="url">別ページの住所</label><input id="url" value="" placeholder="https://"><button id="b5">別ページを開く</button></div>
+<div id="pagebox" hidden><button id="b6" disabled>架空の文（2万字）を本体に渡す</button></div>
+<div class="st wait" id="s4">まだ</div></section>
+
+<section><h2>結果</h2>
+<button id="bcopy">結果をコピー</button><span id="copied" role="status"></span>
+<textarea id="report" readonly aria-label="結果"></textarea></section>
+
+<script>/* マイクのテスト：画面に頼らない部分（音声認識の自動再開・数の記録・受け渡しの確認）。
+   話した内容は記録（stats・報告）に入れない。 */
+var MicCore = (function () {
+  'use strict';
+  var FATAL = { 'not-allowed': 1, 'service-not-allowed': 1, 'language-not-supported': 1, 'audio-capture': 1 };
+  var STALL_MS = 25000;      // 音があるのに文字が出ない時間がこれを超えたら、つなぎ直す
+  var MAX_DELAY = 15000;
+
+  function newStats() {
+    return { startedAt: 0, elapsedMs: 0, starts: 0, restarts: 0, gapCount: 0, gapTotalMs: 0, gapMaxMs: 0, gaps: [],
+      stalls: 0, errors: {}, finals: 0, chars: 0, rescued: 0, firstTextMs: -1, quietMaxMs: 0, freezes: 0, freezeMaxMs: 0, end: '' };
+  }
+
+  /* o: Recognition, now, setTimeout, clearTimeout, setInterval, clearInterval, isLoud, onText, onTick, onDone */
+  function createSession(o) {
+    var s = newStats(), rec = null, gen = 0, running = false, done = false;
+    var interim = '', nextFinal = 0, gotResult = false, heard = false, opened1 = false, recAt = 0, lastErr = '', streak = 0;
+    var downAt = 0, lastResultAt = 0, loudSince = 0, lastTick = 0, timer = null, ticker = null, stopTimer = null;
+
+    function text(kind, t) { if (o.onText) o.onText(kind, t); }
+
+    function open() {
+      timer = null;
+      if (!running) return;
+      var my = ++gen, r;
+      interim = ''; nextFinal = 0; gotResult = false; lastErr = ''; recAt = o.now(); opened1 = false;
+      try {
+        r = rec = new o.Recognition();
+        r.lang = 'ja-JP'; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+        r.onstart = function () { if (my === gen) opened(); };
+        r.onresult = function (e) { if (my === gen) result(e); };
+        r.onerror = function (e) { if (my === gen) error(e.error || 'unknown'); };
+        r.onend = function () { if (my === gen) closed(); };
+        r.start();
+      } catch (e) {
+        if (my === gen) { error('start-' + (e && e.name || 'error')); closed(); }
+      }
+    }
+    function opened() {
+      s.starts++; opened1 = true;
+      recAt = o.now(); loudSince = 0;
+      if (downAt) { addGap(o.now() - downAt); s.restarts++; downAt = 0; }
+    }
+    function addGap(ms) {
+      s.gapCount++; s.gapTotalMs += ms; s.gapMaxMs = Math.max(s.gapMaxMs, ms);
+      if (s.gaps.length < 200) s.gaps.push([o.now() - s.startedAt - ms, ms]);
+    }
+    function result(e) {
+      var t = o.now(), now = '';
+      for (var i = e.resultIndex; i < e.results.length; i++) {
+        var w = e.results[i][0].transcript;
+        if (!e.results[i].isFinal) { now += w; continue; }
+        if (i < nextFinal) continue;   // 同じ文が2回届いても1回だけ数える
+        nextFinal = i + 1;
+        if (w) { s.finals++; s.chars += w.length; text('final', w); }
+      }
+      interim = now;
+      if (s.firstTextMs < 0) s.firstTextMs = t - s.startedAt;
+      s.quietMaxMs = Math.max(s.quietMaxMs, t - lastResultAt);
+      lastResultAt = t; loudSince = 0; gotResult = heard = true;
+      text('interim', interim);
+    }
+    function error(code) { lastErr = code; s.errors[code] = (s.errors[code] || 0) + 1; }
+
+    function closed() {
+      var t = o.now(), life = t - recAt;
+      gen++; rec = null;
+      if (interim) { s.rescued++; s.chars += interim.length; text('final', interim); interim = ''; text('interim', ''); }
+      if (!running) return finish(s.end || 'stop');
+      if (!downAt) downAt = t;
+      if (gotResult) streak = 0;
+      else if (life < 2000 || (lastErr && lastErr !== 'no-speech' && lastErr !== 'aborted')) streak++;
+      else streak = 0;
+      if (FATAL[lastErr] && (!heard || streak >= 3)) { running = false; return finish('error:' + lastErr); }
+      timer = o.setTimeout(open, streak ? Math.min(MAX_DELAY, 500 * Math.pow(2, streak - 1)) : 200);
+    }
+    function forceClose() {          // 終わりの知らせが来ないときも、こちらから閉じる
+      var r = rec;
+      if (r) { var my = gen; try { r.abort(); } catch (e) {} if (my !== gen) return; }
+      closed();
+    }
+    function tick() {
+      var t = o.now(), step = t - lastTick;
+      lastTick = t;
+      s.elapsedMs = t - s.startedAt;
+      if (step > 5000) { s.freezes++; s.freezeMaxMs = Math.max(s.freezeMaxMs, step); }
+      if (running && rec) {
+        var loud = o.isLoud ? o.isLoud() : false;
+        if (!loud) loudSince = 0; else if (!loudSince) loudSince = t;
+        if (loudSince && t - loudSince > STALL_MS) { s.stalls++; loudSince = 0; forceClose(); }
+        else if (!opened1 && t - recAt > 10000) { error('no-start'); forceClose(); }
+      }
+      if (o.onTick) o.onTick(s);
+    }
+    function finish(why) {
+      if (done) return;
+      done = true; running = false; gen++;
+      var t = o.now();
+      if (downAt) { addGap(t - downAt); downAt = 0; }
+      s.quietMaxMs = Math.max(s.quietMaxMs, t - lastResultAt);
+      s.elapsedMs = t - s.startedAt; s.end = why;
+      o.clearInterval(ticker); o.clearTimeout(timer); o.clearTimeout(stopTimer);
+      if (o.onDone) o.onDone(s);
+    }
+    return {
+      stats: s,
+      start: function () {
+        running = true; s.startedAt = lastResultAt = lastTick = o.now();
+        ticker = o.setInterval(tick, 1000);
+        open();
+      },
+      stop: function (why) {
+        if (done || !running) return;
+        running = false; s.end = why || 'stop';
+        o.clearTimeout(timer);
+        if (!rec) return finish(s.end);
+        stopTimer = o.setTimeout(forceClose, 2500);   // 最後の文を少し待つ
+        try { rec.stop(); } catch (e) { forceClose(); }
+      }
+    };
+  }
+
+  function sec(ms) { return (Math.round(ms / 100) / 10) + '秒'; }
+  function clock(ms) {
+    var t = Math.max(0, Math.floor(ms / 1000));
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return p(Math.floor(t / 3600)) + ':' + p(Math.floor(t / 60) % 60) + ':' + p(t % 60);
+  }
+  var ENDS = { stop: '自分で止めた', limit: '時間まで動いた', running: '途中（最後まで行っていない）' };
+  function statLines(s) {
+    var err = Object.keys(s.errors).map(function (k) { return k + '×' + s.errors[k]; }).join('、') || 'なし';
+    return [
+      '動いた時間：' + clock(s.elapsedMs) + '（' + (ENDS[s.end] || s.end) + '）',
+      '文字の数：' + s.chars + '（文 ' + s.finals + '、止まったとき拾った文 ' + s.rescued + '）',
+      '最初の文字まで：' + (s.firstTextMs < 0 ? '出なかった' : sec(s.firstTextMs)),
+      '途切れ：' + s.gapCount + '回、合計' + sec(s.gapTotalMs) + '、最長' + sec(s.gapMaxMs),
+      '途切れた時刻：' + (s.gaps.slice(0, 20).map(function (g) { return clock(g[0]) + '(' + sec(g[1]) + ')'; }).join(' ') || 'なし') + (s.gaps.length > 20 ? ' ほか' : ''),
+      '音があるのに止まった：' + s.stalls + '回',
+      '文字が出なかった最長：' + sec(s.quietMaxMs),
+      '画面が止まった：' + s.freezes + '回、最長' + sec(s.freezeMaxMs),
+      'エラー：' + err
+    ];
+  }
+
+  /* ---- 本体と別ページの受け渡し ---- */
+  function isLocal(host) { return host === '127.0.0.1' || host === 'localhost'; }
+  // 別ページ側：渡してよい相手は Apps Script の画面だけ（自分がMacの中のテストで動いているときだけ、Macの中も可）
+  function okOpener(origin, myHost) {
+    var u; try { u = new URL(origin); } catch (e) { return false; }
+    if (u.protocol === 'https:' && /\.googleusercontent\.com$/.test(u.hostname)) return true;
+    return isLocal(myHost) && isLocal(u.hostname);
+  }
+  // 本体側：開いてよい住所か
+  function okPage(url, myHost) {
+    var u; try { u = new URL(url); } catch (e) { return null; }
+    if (u.protocol === 'https:' || (isLocal(myHost) && isLocal(u.hostname))) return u;
+    return null;
+  }
+  function sample(n) {
+    var base = 'これは受け渡しを試すための架空の文です。', t = '';
+    while (t.length < n) t += base;
+    return t.slice(0, n);
+  }
+  function sum(t) { var h = 0; for (var i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) >>> 0; return h; }
+
+  return { createSession: createSession, statLines: statLines, clock: clock, okOpener: okOpener, okPage: okPage, sample: sample, sum: sum };
+})();
+</script>
+<script>(function () {
+  'use strict';
+  var IN_GAS = false;
+  var PAGE_URL = "";
+  var CFG = { ask: 30000, mic: 5000, speech: 20000, five: 300000, sixty: 3600000 };
+  if (window.MICTEST_CFG) for (var k in window.MICTEST_CFG) CFG[k] = window.MICTEST_CFG[k];
+  var KEY = 'mictest-last';
+  var $ = function (id) { return document.getElementById(id); };
+  var res = { mic: 'まだ', speech: ['まだ'], both: ['まだ'], pass: 'まだ', wake: 'まだ', prev: null };
+  var Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var busy = false, session = null, meter = null, lock = null, wantLock = false;
+
+  function show(id, kind, t) { $(id).className = 'st ' + kind; $(id).textContent = t; report(); }
+
+  /* ---- 環境 ---- */
+  function env() {
+    var fp = document.permissionsPolicy || document.featurePolicy, mic = '不明';
+    try { if (fp) mic = fp.allowsFeature('microphone') ? '許される' : '止められている'; } catch (e) {}
+    var v = (navigator.userAgent.match(/Chrome\/[\d.]+/) || ['Chrome以外'])[0];
+    return [
+      '場所：' + (IN_GAS ? 'Apps Scriptの中' : '別ページ') + (window.top === window ? '' : '（枠の中）'),
+      'ブラウザ：' + v + (/CrOS/.test(navigator.userAgent) ? '／Chromebook' : '／Chromebook以外'),
+      '安全な接続：' + (window.isSecureContext ? 'はい' : 'いいえ'),
+      '画面の決まりでのマイク：' + mic,
+      'マイクの機能：' + (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? 'ある' : 'ない'),
+      '音声認識の機能：' + (Rec ? 'ある' : 'ない')
+    ];
+  }
+  function report() {
+    var a = ['【マイクのテスト結果】'].concat(env(), ['', '① マイクだけ：' + res.mic, '', '② 文字にするだけ'], res.speech,
+      ['', '③ 同時に'], res.both, ['画面を消さない機能：' + res.wake, '', '④ 受け渡し：' + res.pass]);
+    if (res.prev) a = a.concat(['', '（前に開いたときの③の記録）'], res.prev);
+    $('report').value = a.join('\n');
+  }
+
+  /* ---- 音量 ---- */
+  function openMeter() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return Promise.reject({ name: 'マイクの機能がない' });
+    // 許可の答えがずっと返らないときは、待ち続けずに理由を出す
+    var late = false, giveUp = new Promise(function (_, no) {
+      setTimeout(function () { late = true; no({ name: 'マイクの返事がない' }); }, CFG.ask);
+    });
+    var ask = navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      if (late) { stream.getTracks().forEach(function (t) { t.stop(); }); throw { name: 'マイクの返事がない' }; }
+      var ctx = new (window.AudioContext || window.webkitAudioContext)();
+      var an = ctx.createAnalyser(), buf, m = { max: 0, recent: [], level: 0, lost: false };
+      an.fftSize = 2048; buf = new Float32Array(an.fftSize);
+      ctx.createMediaStreamSource(stream).connect(an);
+      if (ctx.resume) ctx.resume();
+      stream.getAudioTracks()[0].onended = function () { m.lost = true; };
+      var id = setInterval(function () {
+        an.getFloatTimeDomainData(buf);
+        var q = 0; for (var i = 0; i < buf.length; i++) q += buf[i] * buf[i];
+        m.level = Math.sqrt(q / buf.length); m.max = Math.max(m.max, m.level);
+        m.recent.push(m.level); if (m.recent.length > 100) m.recent.shift();
+        $('lv').style.width = Math.min(100, Math.max(0, (20 * Math.log10(m.level + 1e-6) + 60) * 2)) + '%';
+        var low = m.recent.length === 100 && Math.max.apply(null, m.recent) < 0.01;
+        $('low').textContent = m.lost ? 'マイクが切れました' : low ? '音が小さいです。マイクを近づけてください' : '';
+      }, 100);
+      m.loud = function () { return m.recent.slice(-30).some(function (x) { return x > 0.02; }); };
+      m.close = function () {
+        clearInterval(id); stream.getTracks().forEach(function (t) { t.stop(); }); ctx.close();
+        $('lv').style.width = '0'; $('low').textContent = '';
+      };
+      return m;
+    });
+    return Promise.race([ask, giveUp]);
+  }
+  function closeMeter() { if (meter) meter.close(); meter = null; }
+
+  /* ---- 画面を消さない ---- */
+  function keepAwake() {
+    if (!navigator.wakeLock) { res.wake = 'ない'; return; }
+    navigator.wakeLock.request('screen').then(function (l) {
+      if (!wantLock) return l.release();
+      lock = l; res.wake = '使えた';
+    }, function (e) { res.wake = '使えない（' + e.name + '）'; });
+  }
+  document.addEventListener('visibilitychange', function () { if (wantLock && document.visibilityState === 'visible') keepAwake(); });
+  window.addEventListener('beforeunload', function (e) { if (busy) { e.preventDefault(); e.returnValue = ''; } });
+
+  function setBusy(b, canStop) {
+    busy = b;
+    ['b1', 'b2', 'b3', 'b4'].forEach(function (id) { $(id).disabled = b; });
+    $('bstop').disabled = !canStop;
+  }
+  function clearText() { $('final').textContent = ''; $('interim').textContent = ''; $('time').textContent = '00:00:00'; }
+
+  /* ---- ① ---- */
+  $('b1').onclick = function () {
+    setBusy(true); show('s1', 'wait', 'マイクの許可を待っています');
+    openMeter().then(function (m) {
+      meter = m; show('s1', 'wait', '話してください');
+      setTimeout(function () {
+        var v = Math.round(m.max * 1000) / 1000, ok = m.max > 0.01;
+        closeMeter(); setBusy(false);
+        res.mic = ok ? 'できた（いちばん大きい音 ' + v + '）' : 'マイクは開いたが音が入らない（' + v + '）';
+        show('s1', ok ? 'ok' : 'ng', res.mic);
+      }, CFG.mic);
+    }).catch(function (e) {
+      closeMeter(); setBusy(false);
+      res.mic = 'だめ（' + (e && e.name || 'エラー') + '）'; show('s1', 'ng', res.mic);
+    });
+  };
+
+  /* ---- ②③ ---- */
+  function run(limit, row, slot, save) {
+    var stopping = false;
+    clearText();
+    if (!Rec) { closeMeter(); setBusy(false); wantLock = false; res[slot] = ['だめ（音声認識の機能がない）']; return show(row, 'ng', res[slot][0]); }
+    show(row, 'wait', '話してください');
+    session = MicCore.createSession({
+      Recognition: Rec, now: Date.now,
+      setTimeout: setTimeout.bind(window), clearTimeout: clearTimeout.bind(window),
+      setInterval: setInterval.bind(window), clearInterval: clearInterval.bind(window),
+      isLoud: meter ? meter.loud : null,
+      onText: function (kind, t) {
+        if (kind === 'interim') $('interim').textContent = t;
+        else { $('final').textContent += t + '。'; $('text').scrollTop = 1e9; }
+      },
+      onTick: function (s) {
+        $('time').textContent = MicCore.clock(s.elapsedMs);
+        if (save && s.elapsedMs % 5000 < 1100) store(s);
+        if (!stopping && s.elapsedMs >= limit) { stopping = true; session.stop('limit'); }
+      },
+      onDone: function (s) {
+        var meterMax = meter ? meter.max : 0;
+        $('time').textContent = MicCore.clock(s.elapsedMs);
+        closeMeter(); wantLock = false; if (lock) lock.release(); lock = null;
+        res[slot] = MicCore.statLines(s);
+        if (save) { res[slot].push('いちばん大きい音：' + Math.round(meterMax * 1000) / 1000); store(s); }
+        setBusy(false); session = null;
+        var ok = s.chars > 0;
+        show(row, ok ? 'ok' : 'ng', (ok ? 'できた（' + s.chars + '字、途切れ ' + s.gapCount + '回）' : '文字が出なかった') +
+          (/^error:/.test(s.end) ? '\n止まった理由：' + s.end.slice(6) : ''));
+      }
+    });
+    session.start();
+  }
+  // 途中で落ちても数だけは残す（話した言葉は入れない）
+  function store(s) {
+    var c = JSON.parse(JSON.stringify(s)); if (!c.end) c.end = 'running';
+    try { localStorage.setItem(KEY, JSON.stringify(c)); } catch (e) {}
+  }
+  $('b2').onclick = function () { setBusy(true, true); run(CFG.speech, 's2', 'speech', false); };
+  function both(limit) {
+    setBusy(true); show('s3', 'wait', 'マイクの許可を待っています');
+    wantLock = true; keepAwake();
+    openMeter().then(function (m) { meter = m; }, function (e) {
+      return '音量は測れない（' + (e && e.name || 'エラー') + '）';
+    }).then(function (note) {
+      setBusy(true, true); run(limit, 's3', 'both', true);
+      if (note) $('low').textContent = note;
+    });
+  }
+  $('b3').onclick = function () { both(CFG.five); };
+  $('b4').onclick = function () { both(CFG.sixty); };
+  $('bstop').onclick = function () { $('bstop').disabled = true; if (session) session.stop('stop'); };
+
+  /* ---- ④ ---- */
+  var APP = 'mictest';
+  if (IN_GAS) {
+    $('gasbox').hidden = false; $('url').value = PAGE_URL;
+    var win = null, pageOrigin = '', code = '';
+    $('b5').onclick = function () {
+      var u = MicCore.okPage($('url').value.trim(), location.hostname);
+      if (!u) return show('s4', 'ng', '住所は https:// で始まるものを入れてください');
+      var a = new Uint32Array(4); crypto.getRandomValues(a); code = Array.prototype.join.call(a, '-');
+      pageOrigin = u.origin; u.hash = code;
+      win = window.open(u.href, '_blank', 'width=900,height=900');
+      res.pass = win ? '別ページを開いた。返事を待っている' : 'だめ（別ウィンドウが止められた）';
+      show('s4', win ? 'wait' : 'ng', res.pass);
+    };
+    window.addEventListener('message', function (e) {
+      var d = e.data;
+      if (!win || e.source !== win || e.origin !== pageOrigin || !d || d.app !== APP || d.code !== code) return;
+      if (d.type === 'hello') {
+        win.postMessage({ app: APP, type: 'welcome', code: code }, pageOrigin);
+        if (!/^できた/.test(res.pass)) { res.pass = 'つながった。別ページで「渡す」を押してください'; show('s4', 'wait', res.pass); }
+      } else if (d.type === 'text' && typeof d.text === 'string') {
+        var ok = d.text.length === d.length && MicCore.sum(d.text) === d.sum;
+        win.postMessage({ app: APP, type: 'ack', code: code, ok: ok }, pageOrigin);
+        res.pass = ok ? 'できた（' + d.text.length + '字を受け取った）' : 'だめ（文字が欠けた）';
+        show('s4', ok ? 'ok' : 'ng', res.pass);
+      }
+    });
+  } else {
+    $('pagebox').hidden = false;
+    var myCode = location.hash.slice(1), opener = window.opener, home = '', tries = 0;
+    if (!opener || !myCode) {
+      res.pass = myCode ? 'だめ（本体とのつながりが切れている）' : '本体（Apps Script）から開いたときだけ試せます';
+      show('s4', myCode ? 'ng' : 'wait', res.pass);
+    } else {
+      res.pass = '本体の返事を待っている'; show('s4', 'wait', res.pass);
+      window.addEventListener('message', function (e) {
+        var d = e.data;
+        if (e.source !== opener || !d || d.app !== APP || d.code !== myCode || !MicCore.okOpener(e.origin, location.hostname)) return;
+        if (d.type === 'welcome' && !home) {
+          home = e.origin; $('b6').disabled = false; res.pass = 'つながった'; show('s4', 'wait', res.pass);
+        } else if (d.type === 'ack' && e.origin === home) {
+          res.pass = d.ok ? 'できた（本体が受け取った）' : 'だめ（文字が欠けた）'; show('s4', d.ok ? 'ok' : 'ng', res.pass);
+        }
+      });
+      // あいさつには合言葉だけを入れる（相手がまだ分からないため、文字は入れない）
+      var hello = setInterval(function () {
+        if (home) return clearInterval(hello);
+        if (++tries > 20) { clearInterval(hello); res.pass = 'だめ（本体から返事がない）'; return show('s4', 'ng', res.pass); }
+        opener.postMessage({ app: APP, type: 'hello', code: myCode }, '*');
+      }, 500);
+      $('b6').onclick = function () {
+        var t = MicCore.sample(20000);
+        opener.postMessage({ app: APP, type: 'text', code: myCode, text: t, length: t.length, sum: MicCore.sum(t) }, home);
+      };
+    }
+  }
+
+  /* ---- コピー ---- */
+  $('bcopy').onclick = function () {
+    report();
+    var t = $('report');
+    function old() { t.focus(); t.select(); var ok = false; try { ok = document.execCommand('copy'); } catch (e) {} said(ok); }
+    function said(ok) { $('copied').textContent = ok ? 'コピーしました' : '自動でコピーできません。文を選んで Ctrl+C を押してください'; }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t.value).then(function () { said(true); }, old);
+    else old();
+  };
+
+  $('where').textContent = 'いまの場所：' + (IN_GAS ? 'Apps Scriptの中' : '別ページ');
+  try { var old = localStorage.getItem(KEY); if (old) res.prev = MicCore.statLines(JSON.parse(old)); } catch (e) {}
+  report();
+})();
+</script>
+</body>
+</html>
